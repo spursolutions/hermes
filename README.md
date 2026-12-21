@@ -6,7 +6,8 @@ Shared multi-tenancy for Go services: one shared app, one SQL Server database pe
 |---|---|---|
 | `tenancy` | Tenant catalog, tenant ID on `context.Context`, header parsing, routing errors; each tenant's product and product on `context.Context` | stdlib only |
 | `sqlpool` | Lazily-opened per-tenant `*sqlx.DB` pools with idle eviction; `TENANT_POOL_*` config | `tenancy`, sqlx, mssql |
-| `ginmw` | Gin middleware that resolves and validates the tenant (and, optionally, its product) on every request | `tenancy`, gin |
+| `usercontext` | Signs and verifies who is acting on a call between services that trust one orchestrator (EdDSA JWT, per call) | `tenancy`, golang-jwt |
+| `ginmw` | Gin middleware that resolves and validates the tenant (and, optionally, its product and user context) on every request | `tenancy`, `usercontext`, gin |
 
 ## Installing
 
@@ -69,6 +70,36 @@ p, ok := tenancy.ProductFromContext(ctx) // equals Retail or Wholesale exactly
   themselves.
 - What a service does with a product it doesn't serve (for example a 501) is the service's
   decision, not Hermes'.
+
+## User context
+
+When one orchestrator calls services on a user's behalf, the services need to know who is
+acting and can't receive the user's own token (it is a secret and expires). The orchestrator
+signs the user's claims for each call with an Ed25519 key; each service verifies them with the
+public key.
+
+```go
+// Orchestrator: key from a secret, "<keyID>=<base64 seed>"
+kid, key, err := usercontext.ParsePrivateKey(os.Getenv("SIGNING_KEY"))
+signer, err := usercontext.NewSigner("orchestrator", kid, key, 2*time.Minute)
+token, err := signer.Sign("orders", tenantID, userClaimsJSON)
+req.Header.Set(usercontext.Header, token) // X-User-Context
+
+// Service: public keys, "<keyID>=<base64 key>,..."
+keys, err := usercontext.ParsePublicKeys(os.Getenv("VERIFY_KEYS"))
+verifier, err := usercontext.NewVerifier("orchestrator", "orders", keys)
+api.Use(ginmw.Tenant(catalog), ginmw.UserContext(verifier)) // 401 unless valid
+user, ok := usercontext.FromContext(ctx) // the claims as signed
+```
+
+- EdDSA only; the token names its key (`kid`), the issuer, the audience (the receiving
+  service), the tenant, `iat` and `exp`. Each is checked; the tenant must equal the request's.
+- Sign per call, never store the token: it lives minutes, so retries hours later still work.
+- Tokens larger than 8 KB are refused (`WithMaxSize`); clocks may differ by 30 s
+  (`WithLeeway`).
+- Several public keys let the signer rotate its key: publish the new one, then switch.
+- Every failure is a `usercontext.ErrInvalid` match; `ginmw.UserContext` answers 401 without
+  detail unless you pass `WithErrorHandler`.
 
 ## Errors
 

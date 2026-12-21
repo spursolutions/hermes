@@ -27,9 +27,8 @@ type ResolvedHook func(c *gin.Context, tenantID string)
 type Option func(*config)
 
 type config struct {
-	onError        ErrorHandler
-	onResolved     ResolvedHook
-	consumerHeader string // Product only
+	onError    ErrorHandler
+	onResolved ResolvedHook
 }
 
 // WithErrorHandler replaces the default 400 {"error": "..."} response so a

@@ -20,55 +20,54 @@ func productProbe(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"product": p, "gin_product": c.GetString(ProductContextKey)})
 }
 
-func serveConsumer(r *gin.Engine, consumer string) *httptest.ResponseRecorder {
-	return serveConsumerHeader(r, tenancy.ConsumerHeader, consumer)
-}
-
-func serveConsumerHeader(r *gin.Engine, header, consumer string) *httptest.ResponseRecorder {
+func serveTenant(r *gin.Engine, header string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/probe", nil)
-	if consumer != "" {
-		req.Header.Set(header, consumer)
+	if header != "" {
+		req.Header.Set(tenancy.HeaderName, header)
 	}
 	r.ServeHTTP(w, req)
 	return w
 }
 
-func productCatalog(t *testing.T) *tenancy.ProductCatalog {
+func productCatalog(t *testing.T) *tenancy.Catalog {
 	t.Helper()
-	c, err := tenancy.ParseProductCatalog("web=retail,partner=wholesale", "retail", "wholesale")
+	c, err := tenancy.NewCatalogWithProducts(
+		map[string]string{"acme": "db_acme", "globex": "db_globex"},
+		map[string]tenancy.Product{"acme": "retail", "globex": "wholesale"},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
 }
 
-func TestProduct(t *testing.T) {
+// productRouter runs Tenant then Product, as services wire them.
+func productRouter(c *tenancy.Catalog, opts ...Option) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-
 	r := gin.New()
-	r.Use(Product(productCatalog(t)))
+	r.Use(Tenant(c), Product(c, opts...))
 	r.GET("/probe", productProbe)
+	return r
+}
+
+func TestProduct(t *testing.T) {
+	r := productRouter(productCatalog(t))
 
 	tests := []struct {
 		name     string
-		consumer string
+		header   string
 		wantCode int
 		wantBody string
 	}{
-		{name: "web consumer", consumer: "web", wantCode: http.StatusOK,
+		{name: "tenant with product", header: "acme|u1", wantCode: http.StatusOK,
 			wantBody: `{"gin_product":"retail","product":"retail"}`},
-		{name: "partner consumer", consumer: "partner", wantCode: http.StatusOK,
+		{name: "service call, tenant only", header: "GLOBEX", wantCode: http.StatusOK,
 			wantBody: `{"gin_product":"wholesale","product":"wholesale"}`},
-		{name: "missing consumer rejected", consumer: "", wantCode: http.StatusUnauthorized,
-			wantBody: `{"error":"consumer identity is required"}`},
-		{name: "unmapped consumer rejected", consumer: "other", wantCode: http.StatusForbidden,
-			wantBody: `{"error":"consumer \"other\" is not mapped to a product"}`},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := serveConsumer(r, tt.consumer)
+			w := serveTenant(r, tt.header)
 			if w.Code != tt.wantCode {
 				t.Fatalf("status = %d, want %d (body %s)", w.Code, tt.wantCode, w.Body)
 			}
@@ -79,52 +78,57 @@ func TestProduct(t *testing.T) {
 	}
 }
 
-func TestProduct_WithErrorHandler(t *testing.T) {
+// Product needs Tenant before it: without a tenant on the context it fails
+// closed with the tenant routing error.
+func TestProduct_WithoutTenantOnContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	var got error
-
 	r := gin.New()
-	r.Use(Product(productCatalog(t), WithErrorHandler(func(c *gin.Context, err error) {
-		got = err
-		c.Status(http.StatusTeapot)
-	})))
+	r.Use(Product(productCatalog(t)))
 	r.GET("/probe", productProbe)
 
-	if w := serveConsumer(r, "other"); w.Code != http.StatusTeapot {
+	if w := serveTenant(r, "acme"); w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500 (body %s)", w.Code, w.Body)
+	}
+}
+
+// A tenant that the catalog knows but that has no product can only happen
+// when two catalogs are wired; it is a server fault.
+func TestProduct_TenantWithoutProduct(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var got error
+	r := gin.New()
+	r.Use(Tenant(tenancy.NewCatalog(map[string]string{"initech": "db"})), Product(productCatalog(t),
+		WithErrorHandler(func(c *gin.Context, err error) {
+			got = err
+			c.Status(http.StatusTeapot)
+		})))
+	r.GET("/probe", productProbe)
+
+	if w := serveTenant(r, "initech"); w.Code != http.StatusTeapot {
 		t.Fatalf("status = %d, want custom handler's 418", w.Code)
 	}
-	var unknown *tenancy.UnknownConsumerError
-	if !errors.As(got, &unknown) || unknown.Consumer != "other" {
-		t.Fatalf("handler got %v, want *UnknownConsumerError for other", got)
+	var missing *tenancy.NoProductError
+	if !errors.As(got, &missing) || missing.TenantID != "initech" {
+		t.Fatalf("handler got %v, want *NoProductError for initech", got)
 	}
 }
 
 func TestProduct_WithOnResolved(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	var resolved string
+	r := productRouter(productCatalog(t), WithOnResolved(func(_ *gin.Context, p string) { resolved = p }))
 
-	r := gin.New()
-	r.Use(Product(productCatalog(t), WithOnResolved(func(_ *gin.Context, p string) { resolved = p })))
-	r.GET("/probe", productProbe)
-
-	if w := serveConsumer(r, "partner"); w.Code != http.StatusOK {
+	if w := serveTenant(r, "globex"); w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
 	}
 	if resolved != "wholesale" {
 		t.Fatalf("hook got %q, want wholesale", resolved)
 	}
-
-	resolved = ""
-	serveConsumer(r, "other")
-	if resolved != "" {
-		t.Fatal("hook must not run for rejected requests")
-	}
 }
 
 func TestProduct_PanicsOnWiringMistakes(t *testing.T) {
 	for name, build := range map[string]func(){
-		"nil catalog":  func() { Product(nil) },
-		"empty header": func() { Product(productCatalog(t), WithConsumerHeader(" ")) },
+		"nil catalog":              func() { Product(nil) },
+		"catalog without products": func() { Product(tenancy.NewCatalog(map[string]string{"acme": "db"})) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -134,20 +138,5 @@ func TestProduct_PanicsOnWiringMistakes(t *testing.T) {
 			}()
 			build()
 		})
-	}
-}
-
-func TestProduct_WithConsumerHeader(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	r := gin.New()
-	r.Use(Product(productCatalog(t), WithConsumerHeader("X-Client-Name")))
-	r.GET("/probe", productProbe)
-
-	if w := serveConsumerHeader(r, "X-Client-Name", "web"); w.Code != http.StatusOK {
-		t.Fatalf("custom header: status = %d, want 200 (body %s)", w.Code, w.Body)
-	}
-	if w := serveConsumer(r, "web"); w.Code != http.StatusUnauthorized {
-		t.Fatalf("default header must be ignored: status = %d, want 401", w.Code)
 	}
 }

@@ -1,9 +1,7 @@
 package ginmw
 
 import (
-	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -15,45 +13,45 @@ import (
 // should use tenancy.ProductFromContext instead.
 const ProductContextKey = "product"
 
-// WithConsumerHeader makes Product read the consumer from the named header
-// instead of tenancy.ConsumerHeader. It has no effect on Tenant.
-func WithConsumerHeader(name string) Option {
-	return func(c *config) { c.consumerHeader = name }
-}
-
-// Product returns middleware that establishes the request's product from the
-// gateway-injected consumer header (tenancy.ConsumerHeader unless
-// WithConsumerHeader says otherwise). A request with no consumer, or whose
-// consumer is not in the catalog, is rejected before any handler runs, so
-// downstream code can assume a product is present and never has to guess
-// one.
+// Product returns middleware that puts the tenant's product on the request,
+// read from the catalog for the tenant that Tenant resolved. It must run
+// after Tenant. The product is a fact of the tenant, so it never comes from
+// the caller, and every request of a tenant, from any caller, gets the same
+// product.
 //
 // It takes the same options as Tenant. The error handler receives
-// tenancy.ErrNoConsumer or a tenancy.ErrUnknownConsumer match; by default
-// they are answered 401 and 403. A ResolvedHook receives the product.
+// tenancy.ErrMissing when no tenant is on the context (Product wired before
+// Tenant) or a tenancy.ErrNoProduct match; both are server faults and are
+// answered 500 by default. A ResolvedHook receives the product.
 //
 // On success the product is attached to the request's context.Context
 // (tenancy.ProductFromContext) and set on the Gin context under
 // ProductContextKey.
 //
-// Product panics if catalog is nil or the consumer header is empty: both
-// are wiring mistakes that would otherwise reject every request at runtime.
-func Product(catalog *tenancy.ProductCatalog, opts ...Option) gin.HandlerFunc {
+// Product panics if catalog is nil or carries no products (it was loaded
+// without tenancy.RequireProducts): both would fail every request.
+func Product(catalog *tenancy.Catalog, opts ...Option) gin.HandlerFunc {
 	if catalog == nil {
-		panic("ginmw.Product: nil product catalog")
+		panic("ginmw.Product: nil catalog")
 	}
-	cfg := config{onError: defaultProductErrorHandler, consumerHeader: tenancy.ConsumerHeader}
+	if !catalog.HasProducts() {
+		panic("ginmw.Product: catalog has no products; load it with tenancy.RequireProducts")
+	}
+	cfg := config{onError: defaultProductErrorHandler}
 	for _, o := range opts {
 		o(&cfg)
 	}
-	if strings.TrimSpace(cfg.consumerHeader) == "" {
-		panic("ginmw.Product: empty consumer header name")
-	}
 
 	return func(c *gin.Context) {
-		p, err := catalog.Resolve(c.GetHeader(cfg.consumerHeader))
-		if err != nil {
-			cfg.onError(c, err)
+		tenantID, ok := tenancy.IDFromContext(c.Request.Context())
+		if !ok {
+			cfg.onError(c, tenancy.ErrMissing)
+			c.Abort()
+			return
+		}
+		p, ok := catalog.ProductFor(tenantID)
+		if !ok {
+			cfg.onError(c, tenancy.NoProduct(tenantID))
 			c.Abort()
 			return
 		}
@@ -69,10 +67,8 @@ func Product(catalog *tenancy.ProductCatalog, opts ...Option) gin.HandlerFunc {
 	}
 }
 
-func defaultProductErrorHandler(c *gin.Context, err error) {
-	status := http.StatusForbidden
-	if errors.Is(err, tenancy.ErrNoConsumer) {
-		status = http.StatusUnauthorized
-	}
-	c.JSON(status, gin.H{"error": err.Error()})
+// defaultProductErrorHandler answers 500: a request reaching Product has
+// passed Tenant, so a missing tenant or product is a wiring or catalog fault.
+func defaultProductErrorHandler(c *gin.Context, _ error) {
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant product is not configured"})
 }

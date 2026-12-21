@@ -4,65 +4,151 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 )
 
-// Product names the product a request acts for, when tenants of different
-// products keep their data in databases with different schemas. Hermes does
-// not define the products: each service passes the ones it accepts to
-// ParseProductCatalog or LoadProductCatalogFromEnv.
+// Product names the product a tenant runs on, when tenants of different
+// products keep their data in databases with different schemas. A tenant's
+// database has one product's schema, so the product is a fact of the tenant
+// and is read from the tenant catalog, never from the caller. Hermes does
+// not define the products: each service passes the ones it knows to
+// RequireProducts.
 type Product string
 
-// ConsumerHeader is the default gateway-injected request header naming the
-// authenticated client (the gateway "consumer"). When each product signs in
-// as its own client, the client decides the product.
-const ConsumerHeader = "X-Consumer-Username"
+// ProductEnvPrefix is the prefix of the env vars that give each tenant's
+// product: "product_<tenantID>=<product>", next to "tenant_<tenantID>".
+const ProductEnvPrefix = "product_"
 
-// ProductEnvVar holds the consumer -> product map as comma-separated
-// consumer=product pairs, e.g. "web=retail,partner=wholesale".
-const ProductEnvVar = "CONSUMER_PRODUCTS"
+// ErrNoProduct indicates that a tenant has no product in the catalog: the
+// catalog was loaded without RequireProducts, a deployment fault rather than
+// a client error. Errors for a specific tenant are *NoProductError.
+var ErrNoProduct = errors.New("tenant has no product")
 
-// ErrNoConsumer indicates that no consumer was present on the request,
-// i.e. it did not come through the gateway's authentication.
-var ErrNoConsumer = errors.New("consumer identity is required")
-
-// ErrUnknownConsumer indicates that the request's consumer is not mapped to
-// a product. Errors for a specific consumer are *UnknownConsumerError and
-// match ErrUnknownConsumer via errors.Is.
-var ErrUnknownConsumer = errors.New("consumer is not mapped to a product")
-
-// UnknownConsumerError names the consumer that failed product lookup.
-type UnknownConsumerError struct {
-	Consumer string
+// NoProductError names the tenant whose product is missing.
+type NoProductError struct {
+	TenantID string
 }
 
-func (e *UnknownConsumerError) Error() string {
-	return fmt.Sprintf("consumer %q is not mapped to a product", e.Consumer)
+func (e *NoProductError) Error() string { return "tenant has no product: " + e.TenantID }
+
+// Is makes errors.Is(err, ErrNoProduct) true for any *NoProductError.
+func (e *NoProductError) Is(target error) bool { return target == ErrNoProduct }
+
+// NoProduct returns the error for a tenant without a product.
+func NoProduct(tenantID string) error {
+	return &NoProductError{TenantID: tenantID}
 }
 
-// Is makes errors.Is(err, ErrUnknownConsumer) true for any *UnknownConsumerError.
-func (e *UnknownConsumerError) Is(target error) bool { return target == ErrUnknownConsumer }
+// CatalogOption customizes LoadCatalogFromEnv.
+type CatalogOption func(*catalogConfig)
 
-// UnknownConsumer returns the error for a consumer that is not in the product catalog.
-func UnknownConsumer(consumer string) error {
-	return &UnknownConsumerError{Consumer: consumer}
+type catalogConfig struct {
+	requireProducts bool
+	known           []Product
 }
 
-// ProductCatalog maps a gateway consumer name to the product it acts for.
-// Consumer names are matched exactly, as the gateway sends them. It is
-// immutable once built and safe for concurrent use.
-type ProductCatalog struct {
-	products map[string]Product
+// RequireProducts makes the catalog load each tenant's product from
+// "product_<tenantID>" and fail unless every tenant has exactly one of the
+// known products. Product names match the known ones regardless of case, and
+// a resolved product equals the service's own constant. Pass every product
+// the deployment may hold, not only the ones the service supports, so a
+// shared catalog never fails startup; refuse unsupported ones per request.
+func RequireProducts(known ...Product) CatalogOption {
+	return func(c *catalogConfig) {
+		c.requireProducts = true
+		c.known = known
+	}
 }
 
-// ParseProductCatalog reads "consumer=product,consumer=product". A product
-// name in s matches one of known regardless of case, and the catalog stores
-// that known value exactly as given, so a resolved product always equals the
-// service's own constant. A consumer may appear once. At least one known
-// product is required, so a typo in the configuration fails here instead of
-// mapping a consumer to a product the service does not handle.
-func ParseProductCatalog(s string, known ...Product) (*ProductCatalog, error) {
+// NewCatalogWithProducts returns a Catalog with each tenant's database and
+// product. Every tenant needs a non-empty product and every product a
+// tenant.
+func NewCatalogWithProducts(dbs map[string]string, products map[string]Product) (*Catalog, error) {
+	c := NewCatalog(dbs)
+	normalized := make(map[string]Product, len(products))
+	for tenantID, p := range products {
+		id := Normalize(tenantID)
+		if !c.Has(id) {
+			return nil, fmt.Errorf("product for %q has no tenant", id)
+		}
+		if strings.TrimSpace(string(p)) == "" {
+			return nil, fmt.Errorf("tenant %q has an empty product", id)
+		}
+		normalized[id] = p
+	}
+	for id := range c.dbs {
+		if _, ok := normalized[id]; !ok {
+			return nil, fmt.Errorf("tenant %q has no product", id)
+		}
+	}
+	c.products = normalized
+	return c, nil
+}
+
+// ProductFor returns the tenant's product, or false if the tenant is not
+// registered or the catalog was loaded without products.
+func (c *Catalog) ProductFor(tenantID string) (Product, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	p, ok := c.products[Normalize(tenantID)]
+	return p, ok
+}
+
+// HasProducts reports whether the catalog carries products, i.e. it was
+// built with RequireProducts or NewCatalogWithProducts.
+func (c *Catalog) HasProducts() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.products != nil
+}
+
+// withProductsFromEnv reads "product_<tenantID>" keys for every tenant in c
+// and checks them against the known products.
+func (c *Catalog) withProductsFromEnv(environ []string, known []Product) (*Catalog, error) {
+	allowed, err := knownProducts(known)
+	if err != nil {
+		return nil, err
+	}
+
+	raw := make(map[string]string)
+	for _, entry := range environ {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		tenantID, ok := idFromEnvKey(key, ProductEnvPrefix)
+		if !ok {
+			continue
+		}
+		if !c.Has(tenantID) {
+			return nil, fmt.Errorf("%s%s has no %s%s", ProductEnvPrefix, tenantID, EnvPrefix, tenantID)
+		}
+		raw[tenantID] = strings.TrimSpace(value)
+	}
+
+	products := make(map[string]Product, len(raw))
+	for _, tenantID := range c.IDs() {
+		value := raw[tenantID]
+		if value == "" {
+			return nil, fmt.Errorf("tenant %q has no %s%s", tenantID, ProductEnvPrefix, tenantID)
+		}
+		p, ok := allowed[strings.ToLower(value)]
+		if !ok {
+			return nil, fmt.Errorf("tenant %q has unknown product %q (want one of %v)", tenantID, value, known)
+		}
+		products[tenantID] = p
+	}
+	return NewCatalogWithProducts(c.dbs, products)
+}
+
+// knownProducts maps each known product's lower-case name to the product.
+func knownProducts(known []Product) (map[string]Product, error) {
 	if len(known) == 0 {
 		return nil, errors.New("no known products given")
 	}
@@ -74,73 +160,7 @@ func ParseProductCatalog(s string, known ...Product) (*ProductCatalog, error) {
 		}
 		allowed[key] = p
 	}
-
-	products := make(map[string]Product)
-	for _, pair := range strings.Split(s, ",") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		consumer, value, ok := strings.Cut(pair, "=")
-		consumer = strings.TrimSpace(consumer)
-		if !ok || consumer == "" {
-			return nil, fmt.Errorf("%q is not consumer=product", pair)
-		}
-		p, ok := allowed[strings.ToLower(strings.TrimSpace(value))]
-		if !ok {
-			return nil, fmt.Errorf("consumer %q maps to unknown product %q (want one of %v)", consumer, value, known)
-		}
-		if _, dup := products[consumer]; dup {
-			return nil, fmt.Errorf("consumer %q is listed twice", consumer)
-		}
-		products[consumer] = p
-	}
-	return &ProductCatalog{products: products}, nil
-}
-
-// LoadProductCatalogFromEnv loads the product catalog from CONSUMER_PRODUCTS,
-// accepting only the known products. An empty catalog is an error, like an
-// empty tenant catalog: a service with no consumers would reject every request.
-func LoadProductCatalogFromEnv(known ...Product) (*ProductCatalog, error) {
-	c, err := ParseProductCatalog(os.Getenv(ProductEnvVar), known...)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", ProductEnvVar, err)
-	}
-	if c.Size() == 0 {
-		return nil, fmt.Errorf("product catalog is empty: %s maps no consumers", ProductEnvVar)
-	}
-	return c, nil
-}
-
-// ProductFor returns the product of a consumer, or false if it is not mapped.
-func (c *ProductCatalog) ProductFor(consumer string) (Product, bool) {
-	if c == nil {
-		return "", false
-	}
-	p, ok := c.products[consumer]
-	return p, ok
-}
-
-// Resolve returns the product for a consumer header value: ErrNoConsumer
-// when it is empty, an UnknownConsumer error when it is not mapped.
-func (c *ProductCatalog) Resolve(consumer string) (Product, error) {
-	consumer = strings.TrimSpace(consumer)
-	if consumer == "" {
-		return "", ErrNoConsumer
-	}
-	p, ok := c.ProductFor(consumer)
-	if !ok {
-		return "", UnknownConsumer(consumer)
-	}
-	return p, nil
-}
-
-// Size reports how many consumers are mapped.
-func (c *ProductCatalog) Size() int {
-	if c == nil {
-		return 0
-	}
-	return len(c.products)
+	return allowed, nil
 }
 
 type productKey struct{}

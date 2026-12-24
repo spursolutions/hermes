@@ -10,10 +10,12 @@ import (
 
 // Catalog is the in-memory view of the tenant routing metadata. It maps
 // the canonical tenant identity (the gateway-injected tenant ID) to the
-// tenant database name.
+// tenant database name and, when loaded with RequireProducts, to the
+// tenant's product.
 type Catalog struct {
-	mu  sync.RWMutex
-	dbs map[string]string
+	mu       sync.RWMutex
+	dbs      map[string]string
+	products map[string]Product // nil unless products were required
 }
 
 // NewCatalog returns a Catalog populated from the given tenant ID ->
@@ -78,12 +80,28 @@ const EnvPrefix = "tenant_"
 // typically injected from a Kubernetes ConfigMap via env/envFrom. Each
 // tenant entry is named "tenant_<tenantID>" and its value is the tenant
 // database name. An empty catalog is an error: a service with no tenants
-// would reject every request.
-func LoadCatalogFromEnv() (*Catalog, error) {
-	if c := loadFromEnv(os.Environ()); c != nil {
-		return c, nil
+// would reject every request. With RequireProducts, each tenant's product
+// is read from "product_<tenantID>" as well; without it those keys are
+// ignored.
+func LoadCatalogFromEnv(opts ...CatalogOption) (*Catalog, error) {
+	return loadCatalog(os.Environ(), opts...)
+}
+
+func loadCatalog(environ []string, opts ...CatalogOption) (*Catalog, error) {
+	var cfg catalogConfig
+	for _, o := range opts {
+		o(&cfg)
 	}
-	return nil, fmt.Errorf("tenant catalog is empty: no %s* mappings found in environment", EnvPrefix)
+	c := loadFromEnv(environ)
+	if c == nil {
+		return nil, fmt.Errorf("tenant catalog is empty: no %s* mappings found in environment", EnvPrefix)
+	}
+	if cfg.requireProducts {
+		if err := c.loadProducts(environ, cfg.known); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
 func loadFromEnv(environ []string) *Catalog {
@@ -126,7 +144,13 @@ func loadFromEnv(environ []string) *Catalog {
 // and true, or "", false for any non-tenant env var. Hyphens are allowed
 // because tenant IDs double as DNS subdomains, where "-" is legal.
 func tenantIDFromEnvKey(key string) (string, bool) {
-	tenantID, ok := strings.CutPrefix(key, EnvPrefix)
+	return idFromEnvKey(key, EnvPrefix)
+}
+
+// idFromEnvKey extracts the tenant ID from a catalog env var key with the
+// given prefix, under the rules of tenantIDFromEnvKey.
+func idFromEnvKey(key, prefix string) (string, bool) {
+	tenantID, ok := strings.CutPrefix(key, prefix)
 	if !ok || tenantID == "" {
 		return "", false
 	}

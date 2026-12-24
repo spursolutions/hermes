@@ -14,22 +14,27 @@ import (
 // should use tenancy.IDFromContext instead.
 const ContextKey = "tenant_id"
 
+// ProductContextKey is the Gin context key under which the tenant's product
+// is exposed, when the catalog has products. Code that only sees
+// context.Context should use tenancy.ProductFromContext instead.
+const ProductContextKey = "product"
+
 // ErrorHandler writes the response for a rejected request. err is
 // tenancy.ErrMissing or a tenancy.ErrUnknown match; pass it through
 // tenancy.ClientMessage for a client-safe message.
 type ErrorHandler func(c *gin.Context, err error)
 
 // ResolvedHook runs after a tenant has been accepted and attached to the
-// request context, e.g. to tag the active trace span.
+// request context, with its product if the catalog has products, e.g. to tag
+// the active trace span.
 type ResolvedHook func(c *gin.Context, tenantID string)
 
 // Option customizes the Tenant middleware.
 type Option func(*config)
 
 type config struct {
-	onError        ErrorHandler
-	onResolved     ResolvedHook
-	consumerHeader string // Product only
+	onError    ErrorHandler
+	onResolved ResolvedHook
 }
 
 // WithErrorHandler replaces the default 400 {"error": "..."} response so a
@@ -52,6 +57,11 @@ func WithOnResolved(h ResolvedHook) Option {
 // On success the tenant ID and raw header are attached to the request's
 // context.Context (tenancy.IDFromContext / tenancy.RawHeaderFromContext)
 // and the tenant ID is set on the Gin context under ContextKey.
+//
+// If the catalog has products (tenancy.RequireProducts), the tenant's product
+// is attached as well (tenancy.ProductFromContext, ProductContextKey). It is a
+// fact of the tenant, so it never comes from the caller. With a catalog
+// without products there is none, and code that needs one must refuse.
 func Tenant(catalog *tenancy.Catalog, opts ...Option) gin.HandlerFunc {
 	cfg := config{onError: defaultErrorHandler}
 	for _, o := range opts {
@@ -76,6 +86,10 @@ func Tenant(catalog *tenancy.Catalog, opts ...Option) gin.HandlerFunc {
 		c.Set(ContextKey, tenantID)
 		ctx := tenancy.WithID(c.Request.Context(), tenantID)
 		ctx = tenancy.WithRawHeader(ctx, raw)
+		if p, ok := catalog.ProductFor(tenantID); ok {
+			c.Set(ProductContextKey, string(p))
+			ctx = tenancy.WithProduct(ctx, p)
+		}
 		c.Request = c.Request.WithContext(ctx)
 
 		if cfg.onResolved != nil {

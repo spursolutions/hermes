@@ -112,3 +112,46 @@ func TestTenant_WithOnResolved(t *testing.T) {
 		t.Fatal("hook must not run for rejected requests")
 	}
 }
+
+// With products in the catalog, Tenant puts the tenant's product on the
+// request, whoever the caller is; the hook already sees it.
+func TestTenant_Product(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withProducts, err := tenancy.NewCatalogWithProducts(
+		map[string]string{"acme": "db_acme", "globex": "db_globex"},
+		map[string]tenancy.Product{"acme": "retail", "globex": "wholesale"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	without := tenancy.NewCatalog(map[string]string{"acme": "db_acme"})
+
+	for name, tt := range map[string]struct {
+		catalog *tenancy.Catalog
+		header  string
+		want    tenancy.Product
+	}{
+		"user call":                 {withProducts, "acme|u1", "retail"},
+		"service call, tenant only": {withProducts, "GLOBEX", "wholesale"},
+		"catalog without products":  {without, "acme|u1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var inHook, inHandler tenancy.Product
+			var onGin string
+			r := gin.New()
+			r.Use(Tenant(tt.catalog, WithOnResolved(func(c *gin.Context, _ string) {
+				inHook, _ = tenancy.ProductFromContext(c.Request.Context())
+			})))
+			r.GET("/probe", func(c *gin.Context) {
+				inHandler, _ = tenancy.ProductFromContext(c.Request.Context())
+				onGin = c.GetString(ProductContextKey)
+			})
+			if w := serve(r, tt.header); w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if inHook != tt.want || inHandler != tt.want || onGin != string(tt.want) {
+				t.Errorf("product: hook %q, handler %q, gin %q; want %q", inHook, inHandler, onGin, tt.want)
+			}
+		})
+	}
+}

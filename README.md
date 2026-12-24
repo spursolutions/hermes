@@ -4,9 +4,16 @@ Shared multi-tenancy for Go services: one shared app, one SQL Server database pe
 
 | Package | What it does | Depends on |
 |---|---|---|
-| `tenancy` | Tenant catalog, tenant ID on `context.Context`, header parsing, routing errors; consumer → product catalog and product on `context.Context` | stdlib only |
+| `tenancy` | Tenant catalog, tenant ID on `context.Context`, header parsing, routing errors; each tenant's product and product on `context.Context` | stdlib only |
 | `sqlpool` | Lazily-opened per-tenant `*sqlx.DB` pools with idle eviction; `TENANT_POOL_*` config | `tenancy`, sqlx, mssql |
-| `ginmw` | Gin middleware that resolves and validates the tenant (and, optionally, the product) on every request | `tenancy`, gin |
+| `ginmw` | Gin middleware that resolves and validates the tenant, with its product if the catalog has products, on every request | `tenancy`, gin |
+
+Hermes answers which tenant a request is for, which product that tenant runs on and where its
+data is. It doesn't know the user: who is behind a call between our services comes from
+[usercontext](https://github.com/spursolutions/usercontext). Neither module depends on the other.
+
+For example, when Tetris asks assignment-api to assign staff to an order, Hermes reads the tenant,
+finds its product and opens its database; `usercontext` verifies which user Tetris acts for.
 
 ## Installing
 
@@ -33,10 +40,11 @@ Repositories take a `sqlpool.DBProvider` and call `db.DB(ctx)` per query. In tes
 ## Products
 
 When tenants of different products keep their data in databases with different schemas, a
-service needs to know which product a request acts for. If each product signs in to the
-gateway as its own client (consumer), and the gateway forwards that consumer on every
-request, a consumer → product catalog turns it into a product. Hermes defines no products:
-each service passes the ones it accepts.
+service needs to know which product a tenant runs on. A tenant's database has one product's
+schema, so the product is a fact of the tenant: it sits in the tenant catalog next to the
+database, as `product_<tenantID>=<product>` beside `tenant_<tenantID>=<database>`, and is
+resolved from the tenant on every request, whoever the caller is. Hermes defines no products:
+each service passes the ones the deployment may hold.
 
 ```go
 const (
@@ -44,33 +52,29 @@ const (
     Wholesale tenancy.Product = "wholesale"
 )
 
-products, err := tenancy.LoadProductCatalogFromEnv(Retail, Wholesale) // CONSUMER_PRODUCTS=web=retail,partner=wholesale
+// tenant_acme=AcmeDB, product_acme=retail
+catalog, err := tenancy.LoadCatalogFromEnv(tenancy.RequireProducts(Retail, Wholesale))
 
 api.Use(ginmw.Tenant(catalog, ginmw.WithErrorHandler(apperror.Respond)))
-api.Use(ginmw.Product(products)) // 401 / 403 {"error": "..."}; see Errors to use your own format
 
 p, ok := tenancy.ProductFromContext(ctx) // equals Retail or Wholesale exactly
 ```
 
-If you pass `WithErrorHandler` to `ginmw.Product`, the handler must recognise the consumer
-errors: `ClientMessage` does not, so a handler built only on it would answer them with an
-empty 400. See [Errors](#errors).
-
-- A product not passed to `LoadProductCatalogFromEnv`, a consumer listed twice or an empty
-  `CONSUMER_PRODUCTS` fails startup.
-- Consumer names match exactly, as the gateway sends them. Product names in
-  `CONSUMER_PRODUCTS` match the known products regardless of case, and a resolved product is
-  always the known value exactly as the service declared it.
-- `ginmw.Product` panics at setup on a nil catalog or an empty header name.
-- `ginmw.Product` reads `X-Consumer-Username` by default; pass `ginmw.WithConsumerHeader` if
-  your gateway uses another header.
-- A request with no consumer fails with `tenancy.ErrNoConsumer`; one whose consumer is not
-  mapped fails with a `tenancy.ErrUnknownConsumer` match. Nothing defaults to a product.
-  `ginmw.Product` answers them 401 and 403 unless you pass `WithErrorHandler`.
-- Services without Gin call `catalog.Resolve(r.Header.Get(tenancy.ConsumerHeader))` and
-  `tenancy.WithProduct` themselves.
-- What a service does with a product it accepts but does not serve on some route (for
-  example a 501) is the service's decision, not Hermes'.
+- With `RequireProducts`, a tenant without a product, or with one not passed to
+  `RequireProducts`, fails startup. Pass every product the shared catalog may hold, not only
+  the ones the service serves, so another product's tenant can't stop it. A `product_` key
+  that is malformed or whose tenant isn't in the catalog is logged and ignored.
+- Without `RequireProducts`, `product_` keys are ignored, so services that don't use products
+  keep working with a catalog that has them.
+- Product names match the known products regardless of case, and a resolved product is always
+  the known value exactly as the service declared it.
+- `ProductFromContext` returns false when the catalog was loaded without `RequireProducts` or
+  the route isn't behind `ginmw.Tenant`. That is a server fault: refuse the request, never
+  assume a product.
+- Services without Gin call `catalog.ProductFor(tenantID)` and `tenancy.WithProduct`
+  themselves.
+- What a service does with a product it doesn't serve (for example a 501) is the service's
+  decision, not Hermes'.
 
 ## Errors
 
@@ -87,18 +91,6 @@ if msg, ok := tenancy.ClientMessage(err); ok {
 `ClientMessage` sees through `fmt.Errorf("...: %w", err)` wrapping, so errors bubbling up
 from repositories still render as 400s.
 
-Consumer errors are authentication failures, not tenant routing errors: `ClientMessage`
-does not claim them. Map them yourself, typically to 401 and 403:
-
-```go
-switch {
-case errors.Is(err, tenancy.ErrNoConsumer):
-    c.JSON(http.StatusUnauthorized, ErrorResponse{Error: err.Error()})
-case errors.Is(err, tenancy.ErrUnknownConsumer):
-    c.JSON(http.StatusForbidden, ErrorResponse{Error: err.Error()})
-}
-```
-
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -109,18 +101,17 @@ case errors.Is(err, tenancy.ErrUnknownConsumer):
 | `TENANT_POOL_CONN_MAX_LIFETIME` | `5m` | Recycle individual connections after this long |
 | `TENANT_POOL_IDLE_TTL` | `30m` | Close a tenant's whole pool after this much inactivity |
 | `TENANT_POOL_SWEEP_INTERVAL` | `5m` | How often idle pools are checked |
-| `CONSUMER_PRODUCTS` | — | Gateway consumer → product, e.g. `web=retail,partner=wholesale`. Only needed with `ginmw.Product` / `LoadProductCatalogFromEnv` |
+| `product_<id>` | — | Tenant ID → product, next to `tenant_<id>`. Read only with `tenancy.RequireProducts` |
 
 ## Security
 
 `ginmw.Tenant` trusts the `X-Authenticated-Userid` header (`tenant_id|user_id`) as-is; it does
 no authentication of its own. Services using it **must only be reachable through a gateway**
 that authenticates the caller, strips any client-supplied `X-Authenticated-Userid`, and sets
-it itself. If a service can be reached directly (bypassing the gateway), any caller can claim
-to be any tenant.
+it itself, **or from trusted workloads inside the cluster** that pass on a tenant the gateway
+authenticated. If anything else can reach a service, it can claim to be any tenant.
 
-The same holds for `ginmw.Product` and its consumer header: the gateway must set it and must
-not pass through a client-supplied value, or a caller could pick its own product.
+The product follows from the tenant; nothing else in the request can change it.
 
 ## License
 

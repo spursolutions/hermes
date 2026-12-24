@@ -6,7 +6,7 @@ Shared multi-tenancy for Go services: one shared app, one SQL Server database pe
 |---|---|---|
 | `tenancy` | Tenant catalog, tenant ID on `context.Context`, header parsing, routing errors; each tenant's product and product on `context.Context` | stdlib only |
 | `sqlpool` | Lazily-opened per-tenant `*sqlx.DB` pools with idle eviction; `TENANT_POOL_*` config | `tenancy`, sqlx, mssql |
-| `ginmw` | Gin middleware that resolves and validates the tenant (and, optionally, its product) on every request | `tenancy`, gin |
+| `ginmw` | Gin middleware that resolves and validates the tenant, with its product if the catalog has products, on every request | `tenancy`, gin |
 
 Hermes answers which tenant a request is for, which product that tenant runs on and where its
 data is. It doesn't know the user: who is behind a call between our services comes from
@@ -56,22 +56,21 @@ const (
 catalog, err := tenancy.LoadCatalogFromEnv(tenancy.RequireProducts(Retail, Wholesale))
 
 api.Use(ginmw.Tenant(catalog, ginmw.WithErrorHandler(apperror.Respond)))
-api.Use(ginmw.Product(catalog)) // after Tenant
 
 p, ok := tenancy.ProductFromContext(ctx) // equals Retail or Wholesale exactly
 ```
 
-- With `RequireProducts`, a tenant without a product, a product without a tenant, or a product
-  not passed to `RequireProducts` fails startup. Pass every product the shared catalog may
-  hold, not only the ones the service serves, so another product's tenant can't stop it.
+- With `RequireProducts`, a tenant without a product, or with one not passed to
+  `RequireProducts`, fails startup. Pass every product the shared catalog may hold, not only
+  the ones the service serves, so another product's tenant can't stop it. A `product_` key
+  that is malformed or whose tenant isn't in the catalog is logged and ignored.
 - Without `RequireProducts`, `product_` keys are ignored, so services that don't use products
   keep working with a catalog that has them.
 - Product names match the known products regardless of case, and a resolved product is always
   the known value exactly as the service declared it.
-- `ginmw.Product` must run after `ginmw.Tenant`. It panics at setup on a nil catalog or one
-  without products. A request without a tenant on its context (`tenancy.ErrMissing`) or whose
-  tenant has no product (`tenancy.ErrNoProduct`) is a server fault: 500 unless you pass
-  `WithErrorHandler`.
+- `ProductFromContext` returns false when the catalog was loaded without `RequireProducts` or
+  the route isn't behind `ginmw.Tenant`. That is a server fault: refuse the request, never
+  assume a product.
 - Services without Gin call `catalog.ProductFor(tenantID)` and `tenancy.WithProduct`
   themselves.
 - What a service does with a product it doesn't serve (for example a 501) is the service's
@@ -91,9 +90,6 @@ if msg, ok := tenancy.ClientMessage(err); ok {
 
 `ClientMessage` sees through `fmt.Errorf("...: %w", err)` wrapping, so errors bubbling up
 from repositories still render as 400s.
-
-`tenancy.ErrNoProduct` is a configuration fault, not a tenant routing error: `ClientMessage`
-does not claim it. Map it to a 500.
 
 ## Configuration
 
@@ -115,7 +111,7 @@ that authenticates the caller, strips any client-supplied `X-Authenticated-Useri
 it itself, **or from trusted workloads inside the cluster** that pass on a tenant the gateway
 authenticated. If anything else can reach a service, it can claim to be any tenant.
 
-`ginmw.Product` reads nothing from the request: the product follows from the tenant.
+The product follows from the tenant; nothing else in the request can change it.
 
 ## License
 

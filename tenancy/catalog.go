@@ -96,10 +96,12 @@ func loadCatalog(environ []string, opts ...CatalogOption) (*Catalog, error) {
 	if c == nil {
 		return nil, fmt.Errorf("tenant catalog is empty: no %s* mappings found in environment", EnvPrefix)
 	}
-	if !cfg.requireProducts {
-		return c, nil
+	if cfg.requireProducts {
+		if err := c.loadProducts(environ, cfg.known); err != nil {
+			return nil, err
+		}
 	}
-	return c.withProductsFromEnv(environ, cfg.known)
+	return c, nil
 }
 
 func loadFromEnv(environ []string) *Catalog {

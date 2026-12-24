@@ -1,8 +1,9 @@
 package tenancy
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 )
@@ -29,9 +30,6 @@ func TestLoadCatalog_RequireProducts(t *testing.T) {
 			t.Errorf("ProductFor(%q) = %q, %v; want %q", tenant, got, ok, want)
 		}
 	}
-	if !c.HasProducts() {
-		t.Error("HasProducts() = false, want true")
-	}
 	if _, ok := c.ProductFor("initech"); ok {
 		t.Error("an unregistered tenant must have no product")
 	}
@@ -57,7 +55,7 @@ func TestLoadCatalog_RequireProducts_Errors(t *testing.T) {
 		want  string
 	}{
 		"tenant without product": {[]string{"tenant_acme=db", "tenant_globex=db2", "product_acme=retail"}, []Product{retail}, `tenant "globex" has no product_globex`},
-		"product without tenant": {[]string{"tenant_acme=db", "product_acme=retail", "product_globex=retail"}, []Product{retail}, `product_globex has no tenant_globex`},
+		"malformed product key":  {[]string{"tenant_acme=db", "product_Acme=retail"}, []Product{retail}, `tenant "acme" has no product_acme`},
 		"unknown product":        {[]string{"tenant_acme=db", "product_acme=other"}, []Product{retail, wholesale}, `tenant "acme" has unknown product "other"`},
 		"empty product":          {[]string{"tenant_acme=db", "product_acme= "}, []Product{retail}, `tenant "acme" has no product_acme`},
 		"no known products":      {[]string{"tenant_acme=db", "product_acme=retail"}, nil, "no known products given"},
@@ -74,15 +72,44 @@ func TestLoadCatalog_RequireProducts_Errors(t *testing.T) {
 	}
 }
 
+// A product key that names no tenant can't affect a request, so it must not
+// stop every service that shares the catalog; it is reported instead.
+func TestLoadCatalog_RequireProducts_WarnsAboutStrayKeys(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	c, err := loadCatalog([]string{
+		"tenant_acme=db", "product_acme=retail",
+		"product_gone=retail",                    // the tenant was removed
+		"tenant_blank= ", "product_blank=retail", // the tenant is skipped: no database
+		"product_Acme=wholesale", // malformed
+	}, RequireProducts(retail, wholesale))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, _ := c.ProductFor("acme"); got != retail {
+		t.Errorf("ProductFor(acme) = %q, want retail", got)
+	}
+	for _, id := range []string{"gone", "blank"} {
+		if _, ok := c.ProductFor(id); ok || c.Has(id) {
+			t.Errorf("%s must not be in the catalog", id)
+		}
+	}
+	for _, key := range []string{"product_gone", "product_blank", "product_Acme"} {
+		if !strings.Contains(logged.String(), "env_key="+key) {
+			t.Errorf("no warning about %s in:\n%s", key, &logged)
+		}
+	}
+}
+
 // Without RequireProducts, product keys are ignored, so a service that
 // doesn't use products keeps working with a ConfigMap that has them.
 func TestLoadCatalog_ProductsIgnoredUnlessRequired(t *testing.T) {
 	c, err := loadCatalog([]string{"tenant_acme=db", "product_acme=anything", "product_ghost=retail"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	if c.HasProducts() {
-		t.Error("HasProducts() = true, want false")
 	}
 	if _, ok := c.ProductFor("acme"); ok {
 		t.Error("ProductFor must report no product when products were not required")
@@ -113,6 +140,19 @@ func TestNewCatalogWithProducts(t *testing.T) {
 	}
 }
 
+// Tenant ids match regardless of case, so two that differ only in case would
+// leave the choice between their entries to map order.
+func TestNewCatalogWithProducts_RefusesIDsThatDifferOnlyInCase(t *testing.T) {
+	if _, err := NewCatalogWithProducts(map[string]string{"acme": "db"},
+		map[string]Product{"acme": retail, "ACME": wholesale}); err == nil {
+		t.Error("products: want an error")
+	}
+	if _, err := NewCatalogWithProducts(map[string]string{"acme": "db1", "ACME": "db2"},
+		map[string]Product{"acme": retail}); err == nil {
+		t.Error("databases: want an error")
+	}
+}
+
 func TestProductContext(t *testing.T) {
 	ctx := WithProduct(context.Background(), retail)
 	if p, ok := ProductFromContext(ctx); !ok || p != retail {
@@ -123,18 +163,5 @@ func TestProductContext(t *testing.T) {
 	}
 	if _, ok := ProductFromContext(WithProduct(context.Background(), "")); ok {
 		t.Error("an empty product must count as absent")
-	}
-}
-
-func TestNoProduct(t *testing.T) {
-	err := NoProduct("acme")
-	if !errors.Is(err, ErrNoProduct) {
-		t.Error("NoProduct must match ErrNoProduct")
-	}
-	if !strings.Contains(err.Error(), "acme") {
-		t.Errorf("error %q must name the tenant", err)
-	}
-	if _, ok := ClientMessage(err); ok {
-		t.Error("a missing product is a configuration fault, not a client routing error")
 	}
 }

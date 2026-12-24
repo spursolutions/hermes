@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -19,26 +20,6 @@ type Product string
 // product: "product_<tenantID>=<product>", next to "tenant_<tenantID>".
 const ProductEnvPrefix = "product_"
 
-// ErrNoProduct indicates that a tenant has no product in the catalog: the
-// catalog was loaded without RequireProducts, a deployment fault rather than
-// a client error. Errors for a specific tenant are *NoProductError.
-var ErrNoProduct = errors.New("tenant has no product")
-
-// NoProductError names the tenant whose product is missing.
-type NoProductError struct {
-	TenantID string
-}
-
-func (e *NoProductError) Error() string { return "tenant has no product: " + e.TenantID }
-
-// Is makes errors.Is(err, ErrNoProduct) true for any *NoProductError.
-func (e *NoProductError) Is(target error) bool { return target == ErrNoProduct }
-
-// NoProduct returns the error for a tenant without a product.
-func NoProduct(tenantID string) error {
-	return &NoProductError{TenantID: tenantID}
-}
-
 // CatalogOption customizes LoadCatalogFromEnv.
 type CatalogOption func(*catalogConfig)
 
@@ -52,7 +33,8 @@ type catalogConfig struct {
 // known products. Product names match the known ones regardless of case, and
 // a resolved product equals the service's own constant. Pass every product
 // the deployment may hold, not only the ones the service supports, so a
-// shared catalog never fails startup; refuse unsupported ones per request.
+// shared catalog never fails startup; refuse unsupported ones per request. A
+// product whose tenant is not in the catalog is logged and ignored.
 func RequireProducts(known ...Product) CatalogOption {
 	return func(c *catalogConfig) {
 		c.requireProducts = true
@@ -62,9 +44,12 @@ func RequireProducts(known ...Product) CatalogOption {
 
 // NewCatalogWithProducts returns a Catalog with each tenant's database and
 // product. Every tenant needs a non-empty product and every product a
-// tenant.
+// tenant, and tenant IDs must differ in more than case.
 func NewCatalogWithProducts(dbs map[string]string, products map[string]Product) (*Catalog, error) {
 	c := NewCatalog(dbs)
+	if c.Size() != len(dbs) {
+		return nil, errors.New("tenant IDs differ only in case or spaces")
+	}
 	normalized := make(map[string]Product, len(products))
 	for tenantID, p := range products {
 		id := Normalize(tenantID)
@@ -73,6 +58,9 @@ func NewCatalogWithProducts(dbs map[string]string, products map[string]Product) 
 		}
 		if strings.TrimSpace(string(p)) == "" {
 			return nil, fmt.Errorf("tenant %q has an empty product", id)
+		}
+		if _, dup := normalized[id]; dup {
+			return nil, fmt.Errorf("tenant %q has two products", id)
 		}
 		normalized[id] = p
 	}
@@ -97,23 +85,13 @@ func (c *Catalog) ProductFor(tenantID string) (Product, bool) {
 	return p, ok
 }
 
-// HasProducts reports whether the catalog carries products, i.e. it was
-// built with RequireProducts or NewCatalogWithProducts.
-func (c *Catalog) HasProducts() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.products != nil
-}
-
-// withProductsFromEnv reads "product_<tenantID>" keys for every tenant in c
-// and checks them against the known products.
-func (c *Catalog) withProductsFromEnv(environ []string, known []Product) (*Catalog, error) {
+// loadProducts gives every tenant in c its product, read from the
+// "product_<tenantID>" keys and checked against the known products. It is
+// for a catalog that is still being built: c is not locked.
+func (c *Catalog) loadProducts(environ []string, known []Product) error {
 	allowed, err := knownProducts(known)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	raw := make(map[string]string)
@@ -124,10 +102,14 @@ func (c *Catalog) withProductsFromEnv(environ []string, known []Product) (*Catal
 		}
 		tenantID, ok := idFromEnvKey(key, ProductEnvPrefix)
 		if !ok {
+			if strings.HasPrefix(key, ProductEnvPrefix) {
+				slog.Warn("ignoring malformed tenant product env var", "env_key", key)
+			}
 			continue
 		}
 		if !c.Has(tenantID) {
-			return nil, fmt.Errorf("%s%s has no %s%s", ProductEnvPrefix, tenantID, EnvPrefix, tenantID)
+			slog.Warn("ignoring product of a tenant that is not in the catalog", "env_key", key)
+			continue
 		}
 		raw[tenantID] = strings.TrimSpace(value)
 	}
@@ -136,15 +118,16 @@ func (c *Catalog) withProductsFromEnv(environ []string, known []Product) (*Catal
 	for _, tenantID := range c.IDs() {
 		value := raw[tenantID]
 		if value == "" {
-			return nil, fmt.Errorf("tenant %q has no %s%s", tenantID, ProductEnvPrefix, tenantID)
+			return fmt.Errorf("tenant %q has no %s%s", tenantID, ProductEnvPrefix, tenantID)
 		}
 		p, ok := allowed[strings.ToLower(value)]
 		if !ok {
-			return nil, fmt.Errorf("tenant %q has unknown product %q (want one of %v)", tenantID, value, known)
+			return fmt.Errorf("tenant %q has unknown product %q (want one of %v)", tenantID, value, known)
 		}
 		products[tenantID] = p
 	}
-	return NewCatalogWithProducts(c.dbs, products)
+	c.products = products
+	return nil
 }
 
 // knownProducts maps each known product's lower-case name to the product.
